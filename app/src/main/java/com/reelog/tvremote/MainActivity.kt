@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
                 connecting = vm.connecting.value,
                 connectionLost = vm.connectionLost.value,
                 scanning = vm.scanning.value,
+                scanLabel = vm.scanLabel.value,
                 tvs = vm.foundTvs.toList(),
                 selectedTv = vm.selectedTv.value,
                 haptics = vm.haptics.value,

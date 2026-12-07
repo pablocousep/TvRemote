@@ -224,6 +224,8 @@ data class RemoteUiState(
     val connecting: Boolean = false,
     val connectionLost: Boolean = false,
     val scanning: Boolean = false,
+    /** What the search is doing right now, e.g. looking in the main router's network. */
+    val scanLabel: String? = null,
     val tvs: List<SamsungTv> = emptyList(),
     val selectedTv: SamsungTv? = null,
     val haptics: Boolean = true,
@@ -1118,7 +1120,8 @@ private fun SettingsTab(state: RemoteUiState, actions: RemoteActions) {
             Spacer(Modifier.height(d.dp(24)))
             TvList(
                 state.scanning, state.tvs, state.savedTvs, state.selectedTv, actions, onChosen = {},
-                connected = state.connected, connecting = state.connecting || state.powerBusy, asleep = state.tvAsleep
+                connected = state.connected, connecting = state.connecting || state.powerBusy, asleep = state.tvAsleep,
+                scanLabel = state.scanLabel
             )
         }
         // Turning the TV on from the phone
@@ -1366,7 +1369,8 @@ private fun Card(content: @Composable ColumnScope.() -> Unit) {
 private fun TvList(
     scanning: Boolean, tvs: List<SamsungTv>, saved: List<SavedTv>, selectedTv: SamsungTv?,
     actions: RemoteActions, onChosen: () -> Unit,
-    connected: Boolean = false, connecting: Boolean = false, asleep: Boolean = false
+    connected: Boolean = false, connecting: Boolean = false, asleep: Boolean = false,
+    scanLabel: String? = null
 ) {
     val d = LocalDs.current
     fun same(a: SamsungTv, b: SamsungTv) =
@@ -1425,7 +1429,7 @@ private fun TvList(
     ) {
         if (scanning) Spinner(Modifier.size(d.dp(26))) else Icon("plus", Modifier.size(d.dp(24)), Ink)
         Spacer(Modifier.width(d.dp(16)))
-        Label(if (scanning) "Buscando televisores…" else "Añadir televisor", 23)
+        Label(if (scanning) scanLabel ?: "Buscando televisores…" else "Añadir televisor", 23)
     }
 
     if (adding && !scanning) {
@@ -1663,7 +1667,8 @@ private fun TvPickerDialog(state: RemoteUiState, actions: RemoteActions, onDismi
             Spacer(Modifier.height(d.dp(24)))
             TvList(
                 state.scanning, state.tvs, state.savedTvs, state.selectedTv, actions, onChosen = onDismiss,
-                connected = state.connected, connecting = state.connecting || state.powerBusy, asleep = state.tvAsleep
+                connected = state.connected, connecting = state.connecting || state.powerBusy, asleep = state.tvAsleep,
+                scanLabel = state.scanLabel
             )
         }
     }

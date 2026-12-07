@@ -37,6 +37,12 @@ data class SamsungTv(
     val displayName: String get() = label?.takeIf { it.isNotBlank() } ?: name
 }
 
+/** Ranges home routers hand out by default (Xiaomi first: its "MiWiFi" routers use .31). */
+private val COMMON_SUBNETS = listOf(
+    "192.168.31", "192.168.1", "192.168.0", "192.168.2", "192.168.100", "192.168.178",
+    "192.168.50", "192.168.86", "192.168.68", "192.168.10", "192.168.11", "10.0.0", "10.0.1"
+)
+
 class SamsungTvDiscovery(private val context: Context) {
     suspend fun discover(): List<SamsungTv> = withContext(Dispatchers.IO) {
         val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -52,6 +58,83 @@ class SamsungTvDiscovery(private val context: Context) {
                 }
             }.awaitAll().filterNotNull().distinctBy { it.ip }.sortedBy { it.name.lowercase() }
         }
+    }
+
+    /**
+     * Search beyond the phone's own network, for when it hangs from a repeater or mesh node in
+     * router mode (eero, Deco…) inside the main router's network: there the TV lives in another
+     * subnet that neither SSDP nor the local scan can see, but plain connections to it still
+     * work. Tries, in order: the subnets of TVs already saved, the subnets of the routers on
+     * the way to the Internet (found with a short-TTL ping), then the usual home-router ranges.
+     * [onProgress] gets the subnet being scanned ("192.168.31").
+     */
+    suspend fun discoverExtended(
+        knownIps: List<String> = emptyList(),
+        /** Also try the routers on the way out and the usual ranges (slower). */
+        wide: Boolean = true,
+        onProgress: (String) -> Unit = {}
+    ): List<SamsungTv> = withContext(Dispatchers.IO) {
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = connectivity.activeNetwork
+        val own = ownSubnets()
+        val subnets = linkedSetOf<String>()
+        knownIps.mapNotNull(::prefix24).forEach { subnets += it }
+        if (wide) {
+            upstreamRouters().mapNotNull(::prefix24).forEach { subnets += it }
+            subnets += COMMON_SUBNETS
+        }
+        subnets.removeAll(own)
+        Log.d("TvDiscovery", "Extended search in: $subnets")
+        val found = mutableListOf<SamsungTv>()
+        val semaphore = Semaphore(96)
+        for (subnet in subnets) {
+            onProgress(subnet)
+            val inSubnet = coroutineScope {
+                (1..254).map { host ->
+                    async(Dispatchers.IO) { semaphore.withPermit { probeSamsungTv("$subnet.$host", network) } }
+                }.awaitAll().filterNotNull()
+            }
+            found += inSubnet
+            // The TV is normally in the first subnet that has one: stop there.
+            if (found.isNotEmpty()) break
+        }
+        found.distinctBy { it.ip }.sortedBy { it.name.lowercase() }
+    }
+
+    /** First three numbers of a private IPv4 address ("192.168.31.20" → "192.168.31"). */
+    private fun prefix24(ip: String): String? {
+        val p = ip.trim().split(".").mapNotNull { it.toIntOrNull() }
+        if (p.size != 4 || p.any { it !in 0..255 }) return null
+        val private = p[0] == 10 || (p[0] == 172 && p[1] in 16..31) || (p[0] == 192 && p[1] == 168)
+        return if (private) "${p[0]}.${p[1]}.${p[2]}" else null
+    }
+
+    private fun ownSubnets(): Set<String> = runCatching {
+        NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+            .flatMap { it.interfaceAddresses }.mapNotNull { (it.address as? Inet4Address)?.hostAddress }
+            .mapNotNull(::prefix24).toSet()
+    }.getOrDefault(emptySet())
+
+    /**
+     * Private addresses of the routers between the phone and the Internet: a ping with TTL 1,
+     * 2 and 3 is answered with "Time to live exceeded" by each hop. Behind a repeater in router
+     * mode, hop 2 is the main router, which tells us the TV's network.
+     */
+    private fun upstreamRouters(): List<String> {
+        val result = mutableListOf<String>()
+        for (ttl in 1..3) {
+            val out = runCatching {
+                val proc = ProcessBuilder("ping", "-c", "1", "-W", "1", "-t", ttl.toString(), "8.8.8.8")
+                    .redirectErrorStream(true).start()
+                val text = proc.inputStream.bufferedReader().use { it.readText() }
+                proc.waitFor(3, TimeUnit.SECONDS)
+                proc.destroy()
+                text
+            }.getOrNull() ?: continue
+            Regex("""[Ff]rom (\d+\.\d+\.\d+\.\d+)""").find(out)?.groupValues?.get(1)
+                ?.takeIf { prefix24(it) != null }?.let { result += it }
+        }
+        return result
     }
 
     private fun discoverSsdp(network: android.net.Network?): Set<String> {

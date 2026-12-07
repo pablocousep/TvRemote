@@ -204,7 +204,11 @@ class TvSession(
     /** Finds the same TV (by MAC, else by name + model) after its IP changed. */
     suspend fun relocate(tv: SamsungTv): SamsungTv? {
         log("Buscando la TV por si ha cambiado de IP…")
-        val found = runCatching { discovery.discover() }.getOrDefault(emptyList())
+        var found = runCatching { discovery.discover() }.getOrDefault(emptyList())
+        // The TV is in another subnet (phone behind a repeater/mesh in router mode): look there.
+        if (found.isEmpty() && !WakeOnLan.sameSubnet(tv.ip)) {
+            found = runCatching { discovery.discoverExtended(listOf(tv.ip), wide = false) }.getOrDefault(emptyList())
+        }
         val byMac = found.firstOrNull { tv.macAddress != null && it.macAddress.equals(tv.macAddress, ignoreCase = true) }
         val match = byMac ?: found.firstOrNull { it.name == tv.name && it.model == tv.model }
         if (match == null || match.ip == tv.ip) {

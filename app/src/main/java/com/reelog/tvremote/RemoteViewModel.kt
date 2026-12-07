@@ -34,6 +34,7 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     val tvAsleep = mutableStateOf(false)
     val savedTvs = mutableStateListOf<SavedTv>().apply { addAll(store.savedTvs) }
     val scanning = mutableStateOf(false)
+    val scanLabel = mutableStateOf<String?>(null)
     val foundTvs = mutableStateListOf<SamsungTv>()
     val selectedTv = mutableStateOf(store.selectedTv)
     val haptics = mutableStateOf(store.haptics)
@@ -367,17 +368,26 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
         scanning.value = true
         viewModelScope.launch {
             try {
-                val result = discovery.discover()
+                var result = discovery.discover()
+                if (result.isEmpty()) {
+                    // Nothing on the phone's own network: the phone may hang from a repeater or
+                    // mesh node in router mode (eero…) and the TV from the main router.
+                    log("Nada en la red del móvil: búsqueda ampliada")
+                    result = discovery.discoverExtended(savedTvs.map { it.tv.ip }) { subnet ->
+                        viewModelScope.launch { scanLabel.value = "Buscando en $subnet.x…" }
+                    }
+                }
                 foundTvs.clear()
                 foundTvs.addAll(result)
                 setStatus(
-                    if (result.isEmpty()) "No se encontraron televisores. Comprueba que estén encendidos y en la misma Wi-Fi."
+                    if (result.isEmpty()) "No se encontraron televisores. Comprueba que estén encendidos, o escribe la IP de la TV abajo."
                     else "${result.size} televisor(es) encontrado(s)"
                 )
             } catch (e: Exception) {
                 setStatus("Error al buscar: ${e.localizedMessage ?: "red no disponible"}")
             } finally {
                 scanning.value = false
+                scanLabel.value = null
             }
         }
     }
