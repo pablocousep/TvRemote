@@ -158,23 +158,47 @@ class TvSession(
 ) {
     private val discovery = SamsungTvDiscovery(context)
 
+    /**
+     * Waits until the TV authorizes this remote. Stops early when the socket fails (no point
+     * waiting the whole timeout for a TV that refused the connection).
+     */
     suspend fun awaitConnected(timeoutMs: Long): Boolean {
         val end = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < end) {
             if (remote.isConnected()) return true
+            if (!remote.isConnecting()) return false
             delay(120)
         }
         return remote.isConnected()
     }
 
+    /** With a saved token the TV answers in a second; a first pairing waits for the user to tap Allow. */
+    private fun authTimeout(ip: String) = if (remote.hasToken(ip)) 9_000L else 35_000L
+
+    /**
+     * One connection to [ip], retried while the TV is on the network but its control channel is
+     * not ready yet (just woken up, or busy after another phone connected).
+     */
+    private suspend fun connectAt(ip: String, attempts: Int): Boolean {
+        for (attempt in 1..attempts) {
+            remote.connect(ip)
+            if (awaitConnected(authTimeout(ip))) return true
+            // Still open: the TV is showing the permission prompt and nobody accepted it.
+            if (remote.isConnecting()) return false
+            if (attempt == attempts) break
+            if (!WakeOnLan.probe(ip, 1500).reachable) return false
+            log("La TV responde pero el canal de control aún no: reintento ${attempt + 1}/$attempts")
+            delay(1200L * attempt)
+        }
+        return false
+    }
+
     /** Connects to [tv]; if it does not answer, looks for it at a new IP (DHCP change). */
-    suspend fun connect(tv: SamsungTv, relocate: Boolean = true): Boolean {
-        remote.connect(tv.ip)
-        if (awaitConnected(30_000)) return true
+    suspend fun connect(tv: SamsungTv, relocate: Boolean = true, attempts: Int = 3): Boolean {
+        if (connectAt(tv.ip, attempts)) return true
         if (!relocate) return false
         val moved = relocate(tv) ?: return false
-        remote.connect(moved.ip)
-        return awaitConnected(30_000)
+        return connectAt(moved.ip, attempts)
     }
 
     /** Finds the same TV (by MAC, else by name + model) after its IP changed. */
@@ -259,13 +283,41 @@ class TvSession(
         }
         val tv = store.selectedTv ?: return status("Elige primero un televisor")
         status("Comprobando ${tv.displayName}…")
-        val probe = WakeOnLan.probe(tv.ip)
+        // Through a Wi-Fi repeater the first answer can be slow: give it a second chance.
+        val probe = WakeOnLan.probe(tv.ip, 1500).takeIf { it.reachable } ?: WakeOnLan.probe(tv.ip, 1500)
         if (probe.reachable) {
             log("La TV responde (estado: ${probe.powerState ?: "no informado"}, red: ${probe.networkType ?: "?"})")
             learnMac(tv, probe.mac)
+            val mac = store.selectedTv?.macAddress
+            if (probe.powerState == "standby" && mac != null) {
+                // Network standby: many models only open the control channel once fully on, and
+                // a magic packet is the reliable way to switch them on from this state.
+                log("TV en reposo con red: Wake-on-LAN a $mac")
+                status("Encendiendo ${tv.displayName}…")
+                val after = WakeOnLan.wakeAndWait(context, mac, tv.ip, timeoutMs = 12_000, log = log, untilOn = true)
+                if (connect(tv, relocate = false, attempts = 4)) {
+                    // "Power on with mobile" off: the packet did nothing, so use the power key.
+                    if (after?.powerState == "standby") {
+                        log("Sigue en reposo: envío KEY_POWER")
+                        remote.sendKey("KEY_POWER")
+                    }
+                    status("Televisor encendido")
+                } else {
+                    status("La TV se está encendiendo. Espera unos segundos y vuelve a intentarlo.")
+                }
+                return
+            }
             if (connect(tv, relocate = false)) {
                 log("Conectado: envío KEY_POWER")
                 remote.sendKey("KEY_POWER")
+            } else if (mac != null) {
+                // Reachable but no control channel: usually standby on a model that does not
+                // report PowerState. Wake it instead of failing.
+                log("Sin canal de control: pruebo Wake-on-LAN")
+                status("Encendiendo ${tv.displayName}…")
+                WakeOnLan.wakeAndWait(context, mac, tv.ip, timeoutMs = 8_000, log = log, untilOn = true)
+                if (connect(tv, relocate = false, attempts = 4)) status("Televisor encendido")
+                else status("La TV responde pero no acepta la conexión. Revisa el permiso en la TV.")
             } else {
                 log("No se pudo abrir el canal de control")
                 status("La TV responde pero no acepta la conexión. Revisa el permiso en la TV.")
@@ -291,6 +343,13 @@ class TvSession(
             }
         }
         if (woke == null || !woke.reachable) {
+            if (!WakeOnLan.sameSubnet(current.ip)) {
+                status(
+                    "El móvil está en otra subred que la TV (repetidor en modo router). Pon el repetidor " +
+                        "en modo puente/AP o conéctate a la Wi-Fi principal para encender la TV."
+                )
+                return
+            }
             status(
                 "La TV no respondió. Activa \"Encender con móvil\" en Ajustes › General › Red › " +
                     "Configuración experta de la TV."
@@ -298,7 +357,8 @@ class TvSession(
             return
         }
         learnMac(current, woke.mac)
-        val up = connect(current, relocate = false)
+        // Right after waking, the REST API answers seconds before the control channel opens.
+        val up = connect(current, relocate = false, attempts = 5)
         if (woke.powerState == "standby" && up) {
             log("Red despierta pero pantalla apagada: envío KEY_POWER")
             remote.sendKey("KEY_POWER")

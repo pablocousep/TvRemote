@@ -53,6 +53,7 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     private var downloadedApk: java.io.File? = null
 
     private var userDisconnected = false
+    private var lastAutoReconnect = 0L
     private var powerJob: Job? = null
 
     private val remote = SamsungRemote(
@@ -72,13 +73,20 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
 
     /** When the phone changes network while the Wi-Fi notice is shown, retry automatically. */
     private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: android.net.Network) = recheckWifi()
+        override fun onAvailable(network: android.net.Network) = recheckWifi(networkBack = true)
         override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) = recheckWifi()
     }
 
-    private fun recheckWifi() {
+    private fun recheckWifi(networkBack: Boolean = false) {
         viewModelScope.launch {
-            val pending = wifiMismatch.value ?: return@launch
+            val pending = wifiMismatch.value
+            if (pending == null) {
+                if (!networkBack) return@launch
+                // Back on a network (or moved between the router and a repeater): reconnect quietly.
+                kotlinx.coroutines.delay(1200)
+                autoReconnect()
+                return@launch
+            }
             kotlinx.coroutines.delay(800) // let Android finish switching
             val still = wifiCheck(pending.tv)
             wifiMismatch.value = still
@@ -150,6 +158,8 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
             msg == "Conectado al Samsung TV"
         val connectionNoise = msg.startsWith("No se pudo conectar") || msg == "Conexión cerrada"
         when {
+            // First pairing: the user has to look at the TV, so say it where they are looking.
+            msg.contains("Acepta el acceso en la pantalla") -> { log(msg); activity.value = "Acepta el acceso en la TV…" }
             progress -> log(msg)
             connectionNoise && canWake() -> log(msg)
             else -> setStatus(msg)
@@ -238,10 +248,31 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     fun text(value: String) = remote.sendText(value)
 
     /** Sends relative pointer movement to Samsung TVs that expose mouse support. */
-    fun mouseMove(dx: Int, dy: Int) = remote.sendMouseMove(dx, dy)
+    fun mouseMove(dx: Int, dy: Int) {
+        lastPointerActivity = System.currentTimeMillis()
+        remote.sendMouseMove(dx, dy)
+    }
 
-    /** Sends a real left mouse click, not the remote's OK key. */
-    fun mouseClick() = remote.sendMouseClick()
+    /**
+     * Sends a real left mouse click, not the remote's OK key. While the TV's pointer is hidden,
+     * Samsung uses the first click only to show it, so a tap needed two touches: wake the
+     * pointer with a tiny move that cancels out, let it appear, then click.
+     */
+    fun mouseClick() {
+        if (!remote.isConnected()) return key("KEY_ENTER")
+        viewModelScope.launch {
+            val idle = System.currentTimeMillis() - lastPointerActivity > 2_000
+            if (idle) {
+                remote.sendMouseMove(1, 0)
+                remote.sendMouseMove(-1, 0)
+                kotlinx.coroutines.delay(90)
+            }
+            remote.sendMouseClick()
+            lastPointerActivity = System.currentTimeMillis()
+        }
+    }
+
+    private var lastPointerActivity = 0L
 
     fun launchApp(app: TvApp) {
         viewModelScope.launch {
@@ -300,6 +331,20 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
 
     fun reconnect() = selectedTv.value?.let { connect(it) }
 
+    /**
+     * Reconnects to the last TV without bothering the user, when nothing else is going on: the
+     * app came back to the foreground, or the phone got its Wi-Fi back.
+     */
+    fun autoReconnect() {
+        val tv = selectedTv.value ?: return
+        if (userDisconnected || remote.isConnected() || connecting.value || powerJob?.isActive == true) return
+        if (wifiMismatch.value != null) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoReconnect < 8_000) return
+        lastAutoReconnect = now
+        connect(tv, auto = true)
+    }
+
     fun disconnect() {
         userDisconnected = true
         connectionLost.value = false
@@ -349,8 +394,8 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
 
     fun power() {
         if (remote.isConnected()) { log("Conectado: envío KEY_POWER"); remote.sendKey("KEY_POWER"); return }
-        // Wake-on-LAN only works on the TV's own network.
-        selectedTv.value?.let { tv -> wifiCheck(tv)?.let { wifiMismatch.value = it; return } }
+        // No SSID check here: a repeater or mesh node can use another network name and still
+        // reach the TV. If the phone really is on another subnet, the power flow says so.
         powerJob { session.power() }
     }
 

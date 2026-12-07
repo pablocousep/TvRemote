@@ -93,6 +93,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Back from the background: the socket may have died meanwhile, so pick the TV up again. */
+    override fun onStart() {
+        super.onStart()
+        vm.autoReconnect()
+    }
+
     /** Asks for location the first time the user connects to a TV, never again after an answer. */
     private fun askLocationOnce() {
         if (WifiNetworks.hasLocationPermission(this)) return

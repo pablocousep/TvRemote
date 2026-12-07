@@ -115,15 +115,22 @@ object WakeOnLan {
                     targets += InetAddress.getByName(tvIp)
                 }
 
+                var sentCount = 0
                 DatagramSocket().use { socket ->
                     socket.broadcast = true
                     val wifi = wifiNetwork(context)
                     if (wifi != null) runCatching { wifi.bindSocket(socket) }
-                    for (address in targets) for (port in intArrayOf(9, 7)) {
-                        runCatching { socket.send(DatagramPacket(packet, packet.size, address, port)) }
+                    // Wi-Fi sends broadcasts at the lowest rate and without retries, and Wi-Fi
+                    // repeaters drop some of them: send every packet a few times.
+                    repeat(3) { burst ->
+                        for (address in targets) for (port in intArrayOf(9, 7)) {
+                            if (runCatching { socket.send(DatagramPacket(packet, packet.size, address, port)) }.isSuccess) sentCount++
+                        }
+                        if (burst < 2) Thread.sleep(40)
                     }
                 }
-                targets.joinToString { it.hostAddress ?: "?" } + " (puertos 9 y 7)"
+                if (sentCount == 0) error("Android no dejó enviar ningún paquete (¿sin Wi-Fi?)")
+                targets.joinToString { it.hostAddress ?: "?" } + " (puertos 9 y 7, x3)"
             }
         }
 
@@ -133,25 +140,57 @@ object WakeOnLan {
      */
     suspend fun wakeAndWait(
         context: Context, mac: String, ip: String,
-        timeoutMs: Long = 22_000, log: (String) -> Unit = {}
+        timeoutMs: Long = 30_000, log: (String) -> Unit = {},
+        /** Keep sending while the TV answers but still reports standby (network standby). */
+        untilOn: Boolean = false
     ): TvProbe? {
+        if (!sameSubnet(ip)) {
+            log("Aviso: el móvil no está en la misma subred que la TV ($ip). Si usas un repetidor, " +
+                "ponlo en modo puente/AP (no router) para que el encendido llegue a la TV.")
+        }
         val start = System.currentTimeMillis()
         var round = 0
+        var last: TvProbe? = null
         while (System.currentTimeMillis() - start < timeoutMs) {
             round++
             val sent = sendRound(context, mac, ip)
             if (round == 1) log(sent.fold({ "Paquetes enviados a $it" }, { "Error al enviar: ${it.localizedMessage}" }))
-            if (sent.isFailure) return null
-            val probe = probe(ip, 700)
+            // A single failed round (Wi-Fi briefly switching) is not the end: try again.
+            if (sent.isFailure) { delay(800); continue }
+            val probe = probe(ip, 1000)
             if (probe.reachable) {
-                log("La TV responde tras ${(System.currentTimeMillis() - start) / 1000.0}s (estado: ${probe.powerState ?: "no informado"})")
-                return probe
+                last = probe
+                if (!untilOn || probe.powerState != "standby") {
+                    log("La TV responde tras ${(System.currentTimeMillis() - start) / 1000.0}s (estado: ${probe.powerState ?: "no informado"})")
+                    return probe
+                }
             }
             delay(500)
+        }
+        if (last != null) {
+            log("La TV responde pero sigue en reposo tras ${timeoutMs / 1000}s")
+            return last
         }
         log("La TV no respondió en ${timeoutMs / 1000}s ($round rondas de paquetes)")
         return null
     }
+
+    /** Whether [ip] is inside one of the phone's own IPv4 networks (the magic packet can reach it). */
+    fun sameSubnet(ip: String): Boolean = runCatching {
+        val target = InetAddress.getByName(ip).address
+        val ifaces = NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+        val v4 = ifaces.flatMap { it.interfaceAddresses }.filter { it.address is Inet4Address }
+        if (v4.isEmpty()) return@runCatching true
+        v4.any { ia ->
+            val own = ia.address.address
+            val bits = ia.networkPrefixLength.toInt().coerceIn(0, 32)
+            (0 until 4).all { i ->
+                val maskBits = (bits - i * 8).coerceIn(0, 8)
+                val mask = if (maskBits == 0) 0 else (0xFF shl (8 - maskBits)) and 0xFF
+                (own[i].toInt() and mask) == (target[i].toInt() and mask)
+            }
+        }
+    }.getOrDefault(true)
 
     private fun localBroadcasts(): List<InetAddress> = runCatching {
         NetworkInterface.getNetworkInterfaces().toList()
