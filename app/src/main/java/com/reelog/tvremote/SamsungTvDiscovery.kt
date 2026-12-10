@@ -78,10 +78,19 @@ class SamsungTvDiscovery(private val context: Context) {
         val network = connectivity.activeNetwork
         val own = ownSubnets()
         val subnets = linkedSetOf<String>()
+        // Include the current network's default gateway and every gateway Android exposes.
+        // This is more reliable than guessing the repeater's subnet from its SSID.
+        gatewayAddresses().mapNotNull(::prefix24).forEach { subnets += it }
         knownIps.mapNotNull(::prefix24).forEach { subnets += it }
         if (wide) {
+            // A repeater in router/NAT mode adds a hop. Try the upstream router addresses
+            // discovered with TTL-limited probes, then common home-router ranges.
             upstreamRouters().mapNotNull(::prefix24).forEach { subnets += it }
             subnets += COMMON_SUBNETS
+            // Cover the common 192.168.x.x layouts that vary by ISP/router configuration.
+            // Keep this bounded; never sweep the entire RFC1918 address space.
+            (0..20).forEach { subnets += "192.168.$it" }
+            (0..3).forEach { subnets += "10.0.$it" }
         }
         subnets.removeAll(own)
         Log.d("TvDiscovery", "Extended search in: $subnets")
@@ -114,6 +123,16 @@ class SamsungTvDiscovery(private val context: Context) {
             .flatMap { it.interfaceAddresses }.mapNotNull { (it.address as? Inet4Address)?.hostAddress }
             .mapNotNull(::prefix24).toSet()
     }.getOrDefault(emptySet())
+
+    /** Gateways Android reports for the active network and its routes. */
+    private fun gatewayAddresses(): List<String> = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val props = cm.getLinkProperties(cm.activeNetwork) ?: return@runCatching emptyList()
+        buildList {
+            props.routes.mapNotNull { it.gateway?.hostAddress }.forEach { add(it) }
+            props.dnsServers.mapNotNull { it.hostAddress }.forEach { add(it) }
+        }.distinct().filter { prefix24(it) != null }
+    }.getOrDefault(emptyList())
 
     /**
      * Private addresses of the routers between the phone and the Internet: a ping with TTL 1,
