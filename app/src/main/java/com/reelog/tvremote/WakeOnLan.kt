@@ -107,8 +107,11 @@ object WakeOnLan {
                 for (i in 0 until 6) packet[i] = 0xFF.toByte()
                 for (i in 0 until 16) for (j in 0 until 6) packet[6 + i * 6 + j] = macBytes[j]
 
+                // Use broadcasts belonging to the phone's active Wi-Fi/Ethernet network.
+                // This matters with wired eero nodes: Android may expose stale/virtual
+                // interfaces too, and sending through one of those does not reach the TV.
                 val targets = linkedSetOf<InetAddress>(InetAddress.getByName("255.255.255.255"))
-                localBroadcasts().forEach { targets += it }
+                localBroadcasts(context).forEach { targets += it }
                 val parts = tvIp.split(".").mapNotNull { it.toIntOrNull() }
                 if (parts.size == 4 && parts.all { it in 0..255 }) {
                     targets += InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255")
@@ -118,8 +121,10 @@ object WakeOnLan {
                 var sentCount = 0
                 DatagramSocket().use { socket ->
                     socket.broadcast = true
-                    val wifi = wifiNetwork(context)
-                    if (wifi != null) runCatching { wifi.bindSocket(socket) }
+                    val localNetwork = preferredLocalNetwork(context)
+                    if (localNetwork != null) {
+                        runCatching { localNetwork.bindSocket(socket) }
+                    }
                     // Wi-Fi sends broadcasts at the lowest rate and without retries, and Wi-Fi
                     // repeaters drop some of them: send every packet a few times.
                     repeat(3) { burst ->
@@ -192,20 +197,52 @@ object WakeOnLan {
         }
     }.getOrDefault(true)
 
-    private fun localBroadcasts(): List<InetAddress> = runCatching {
-        NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { it.interfaceAddresses }
-            .filter { it.address is Inet4Address }
-            .mapNotNull { it.broadcast }
-    }.getOrDefault(emptyList())
+    /**
+     * Broadcast addresses for the active local network. Prefer LinkProperties because
+     * NetworkInterface can also expose VPN, stale Wi-Fi and virtual interfaces whose
+     * broadcasts are not routed through the socket used for WoL.
+     */
+    private fun localBroadcasts(context: Context): List<InetAddress> {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val active = cm?.activeNetwork
+        val fromActiveNetwork = active?.let { network ->
+            runCatching {
+                cm.getLinkProperties(network)?.linkAddresses.orEmpty()
+                    .filter { it.address is Inet4Address }
+                    .mapNotNull { it.broadcast }
+            }.getOrDefault(emptyList())
+        }.orEmpty()
+        if (fromActiveNetwork.isNotEmpty()) return fromActiveNetwork.distinct()
 
-    private fun wifiNetwork(context: Context): Network? {
+        // Fallback for Android devices that do not expose LinkProperties as expected.
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.interfaceAddresses }
+                .filter { it.address is Inet4Address }
+                .mapNotNull { it.broadcast }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Select the active Wi-Fi/Ethernet network instead of the first matching network in
+     * allNetworks. On phones with VPNs or remembered network handles, the first match may
+     * not be the interface the user is currently using (for example, the eero Wi-Fi).
+     */
+    private fun preferredLocalNetwork(context: Context): Network? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        @Suppress("DEPRECATION")
-        return cm.allNetworks.firstOrNull { net ->
-            cm.getNetworkCapabilities(net)?.let {
-                it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        val active = cm.activeNetwork
+        val activeCaps = active?.let(cm::getNetworkCapabilities)
+        if (active != null && activeCaps?.let {
+                it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            } == true) return active
+
+        return cm.allNetworks.firstOrNull { network ->
+            cm.getNetworkCapabilities(network)?.let {
+                (it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+                    !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             } == true
         }
     }
