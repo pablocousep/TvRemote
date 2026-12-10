@@ -209,7 +209,11 @@ object WakeOnLan {
             runCatching {
                 cm.getLinkProperties(network)?.linkAddresses.orEmpty()
                     .filter { it.address is Inet4Address }
-                    .mapNotNull { it.broadcast }
+                    .mapNotNull { link ->
+                        (link.address as? Inet4Address)?.let { address ->
+                            broadcastAddress(address, link.prefixLength)
+                        }
+                    }
             }.getOrDefault(emptyList())
         }.orEmpty()
         if (fromActiveNetwork.isNotEmpty()) return fromActiveNetwork.distinct()
@@ -222,6 +226,24 @@ object WakeOnLan {
                 .filter { it.address is Inet4Address }
                 .mapNotNull { it.broadcast }
         }.getOrDefault(emptyList())
+    }
+
+    /** Computes the IPv4 directed-broadcast address from an interface and prefix. */
+    private fun broadcastAddress(address: Inet4Address, prefixLength: Int): InetAddress? {
+        if (prefixLength !in 0..32) return null
+        val b = address.address
+        val ip = ((b[0].toInt() and 0xff) shl 24) or
+            ((b[1].toInt() and 0xff) shl 16) or
+            ((b[2].toInt() and 0xff) shl 8) or
+            (b[3].toInt() and 0xff)
+        val mask = if (prefixLength == 0) 0 else (-1 shl (32 - prefixLength))
+        val broadcast = (ip and mask) or mask.inv()
+        return InetAddress.getByAddress(byteArrayOf(
+            (broadcast ushr 24).toByte(),
+            (broadcast ushr 16).toByte(),
+            (broadcast ushr 8).toByte(),
+            broadcast.toByte()
+        ))
     }
 
     /**
