@@ -203,19 +203,17 @@ object WakeOnLan {
      * broadcasts are not routed through the socket used for WoL.
      */
     private fun localBroadcasts(context: Context): List<InetAddress> {
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val active = cm?.activeNetwork
-        val fromActiveNetwork = active?.let { network ->
-            runCatching {
-                cm.getLinkProperties(network)?.linkAddresses.orEmpty()
-                    .filter { it.address is Inet4Address }
-                    .mapNotNull { link ->
-                        (link.address as? Inet4Address)?.let { address ->
-                            broadcastAddress(address, link.prefixLength)
-                        }
-                    }
-            }.getOrDefault(emptyList())
-        }.orEmpty()
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            ?: return emptyList()
+        val active = connectivity.activeNetwork
+        val fromActiveNetwork = if (active == null) emptyList() else runCatching {
+            val links: List<android.net.LinkAddress> =
+                connectivity.getLinkProperties(active)?.linkAddresses.orEmpty()
+            links.mapNotNull { link: android.net.LinkAddress ->
+                val address = link.address as? Inet4Address ?: return@mapNotNull null
+                broadcastAddress(address, link.prefixLength)
+            }
+        }.getOrDefault(emptyList())
         if (fromActiveNetwork.isNotEmpty()) return fromActiveNetwork.distinct()
 
         // Fallback for Android devices that do not expose LinkProperties as expected.
